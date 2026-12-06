@@ -11,13 +11,18 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // Admin = signed-in, verified email, whitelisted in Firestore `admins` with
-    // role 'admin'. Same definition as firestore.rules and AuthContext.
+    // Admin = signed-in, verified email, carrying the `admin` custom claim.
+    //
+    // This cannot look the address up in Firestore `admins` the way
+    // firestore.rules does: the app's database is the *named* database
+    // "default", and Storage rules can only read the "(default)" database, so
+    // such a lookup always fails and every upload is denied. The claim is set by
+    // the `grantAdminIfWhitelisted` callable against that same whitelist (verified
+    // email, role 'admin'), and AuthContext calls it when an admin signs in.
     function isAdmin() {
       return request.auth != null
           && request.auth.token.email_verified == true
-          && firestore.exists(/databases/default/documents/admins/$(request.auth.token.email))
-          && firestore.get(/databases/default/documents/admins/$(request.auth.token.email)).data.role == 'admin';
+          && request.auth.token.admin == true;
     }
 
     function isImage() {

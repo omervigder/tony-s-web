@@ -1182,9 +1182,13 @@ function ProductsView({ products, categories, brandingOptions }: { products: Pro
         const url = await getDownloadURL(sRef);
         setForm(prev => ({ ...prev, images: [...prev.images, url] }));
       }
-    } catch (err) {
-      console.error(err);
-      alert('העלאת התמונה נכשלה. נסו שוב.');
+    } catch (err: any) {
+      console.error('[Products] image upload failed:', err);
+      alert(
+        err?.code === 'storage/unauthorized'
+          ? 'אין הרשאה להעלות תמונות. נסו להתנתק ולהתחבר מחדש; אם זה חוזר, יש לבדוק את כללי ה-Storage.'
+          : 'העלאת התמונה נכשלה. נסו שוב.'
+      );
     } finally {
       setUploadingImages(false);
       e.target.value = '';

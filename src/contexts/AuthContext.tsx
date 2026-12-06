@@ -1,7 +1,29 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { app, auth, db } from '../firebase';
+
+const grantAdminIfWhitelisted = httpsCallable<void, { isAdmin: boolean }>(
+  getFunctions(app),
+  'grantAdminIfWhitelisted',
+);
+
+// Storage rules cannot read the app's named Firestore database, so they check an
+// `admin` custom claim instead of the `admins` whitelist. Make sure the signed-in
+// admin's token carries it: ask the server to grant it, then refresh the token so
+// the claim takes effect now rather than at the next hourly refresh. A failure
+// here must not lock the admin out of the panel — only uploads depend on it.
+async function ensureAdminClaim(user: User) {
+  try {
+    const { claims } = await user.getIdTokenResult();
+    if (claims.admin === true) return;
+    const { data } = await grantAdminIfWhitelisted();
+    if (data.isAdmin) await user.getIdToken(true);
+  } catch (err) {
+    console.error('[Auth] could not set the admin claim; uploads will be denied:', err);
+  }
+}
 
 interface AuthContextValue {
   user: User | null;
@@ -27,6 +49,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const adminDoc = await getDoc(doc(db, 'admins', firebaseUser.email));
           if (adminDoc.exists() && adminDoc.data()?.role === 'admin') {
+            await ensureAdminClaim(firebaseUser);
             setUser(firebaseUser);
             setIsAdmin(true);
             setLoading(false);
