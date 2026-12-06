@@ -23,7 +23,7 @@ import {
 // Product/OrderItem/Category and the option types are shared with the storefront —
 // keeping private copies here is what let the two drift apart in the first place.
 import type {
-  OrderItem, Order as StoreOrder, Product, Category, BrandingOption, Coupon,
+  OrderItem, Order as StoreOrder, Product, Category, CategoryGroup, BrandingOption, Coupon,
   ProductColorOption, ProductColorLabel, ProductLengthOption, ProductDiscount, ProductEmbroidery, SiteBanner,
   ProductStock, ProductGiftMode, Settings as StoreSettings,
 } from '../types';
@@ -1060,7 +1060,7 @@ const EMPTY_FORM = {
   discount: { type: 'percent', value: 0, isActive: false, label: '' } as ProductDiscount & { label: string },
 };
 
-function ProductsView({ products, categories, brandingOptions }: { products: Product[]; categories: Category[]; brandingOptions: BrandingOption[] }) {
+function ProductsView({ products, categories, categoryGroups, brandingOptions }: { products: Product[]; categories: Category[]; categoryGroups: CategoryGroup[]; brandingOptions: BrandingOption[] }) {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -1102,6 +1102,10 @@ function ProductsView({ products, categories, brandingOptions }: { products: Pro
     if (hasProducts) { alert(`לא ניתן למחוק — ישנם מוצרים בקטגוריה "${name}"`); return; }
     if (!confirm(`למחוק את הקטגוריה "${name}"?`)) return;
     await deleteDoc(doc(db, 'categories', id));
+    // Drop it from its parent category too, so the group doesn't keep a dead id.
+    for (const g of categoryGroups.filter(g => g.categoryIds.includes(id))) {
+      await updateDoc(doc(db, 'category_groups', g.id), { categoryIds: g.categoryIds.filter(c => c !== id) });
+    }
     showToast('הקטגוריה נמחקה');
   };
   const resetForm = () => setForm(EMPTY_FORM);
@@ -1447,6 +1451,8 @@ function ProductsView({ products, categories, brandingOptions }: { products: Pro
           </button>
         </div>
       </div>
+
+      <CategoryGroupsPanel categories={categories} groups={categoryGroups} />
 
       {/* Grouped by category */}
       <div className="space-y-3">
@@ -3069,6 +3075,206 @@ function CouponsView({ coupons }: { coupons: Coupon[] }) {
   );
 }
 
+/* ─────────────────────────── CategoryGroupsPanel ────────────────────────── */
+/**
+ * Parent categories ("אירועים") that group the existing categories. A group
+ * only stores a list of category ids — the categories themselves are never
+ * edited. A category sits in at most one group: pick it from a group's menu,
+ * or drag its chip onto a group (or back to "ללא קטגוריית אב").
+ */
+function CategoryGroupsPanel({ categories, groups }: { categories: Category[]; groups: CategoryGroup[] }) {
+  const [newName, setNewName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [dragOver, setDragOver] = useState<string | null>(null);
+
+  const catById = new Map(categories.map(c => [c.id, c]));
+  // Ids of deleted categories are skipped, so a group shows what the store shows.
+  const childrenOf = (g: CategoryGroup) =>
+    g.categoryIds.map(id => catById.get(id)).filter((c): c is Category => !!c);
+  const assigned = new Set(groups.flatMap(g => g.categoryIds));
+  const unassigned = categories.filter(c => !assigned.has(c.id));
+
+  const fail = (err: unknown) => {
+    console.error('[CategoryGroups]', err);
+    alert('השמירה נכשלה. נסו שוב.');
+  };
+
+  const addGroup = async () => {
+    const name = newName.trim();
+    if (!name) return;
+    setSaving(true);
+    try {
+      const sortOrder = groups.length ? Math.max(...groups.map(g => g.sortOrder)) + 1 : 0;
+      await addDoc(collection(db, 'category_groups'), { name, categoryIds: [], sortOrder, created_at: new Date() });
+      setNewName('');
+    } catch (err) { fail(err); }
+    finally { setSaving(false); }
+  };
+
+  const renameGroup = async (g: CategoryGroup) => {
+    const name = prompt('שם קטגוריית האב:', g.name)?.trim();
+    if (!name || name === g.name) return;
+    try { await updateDoc(doc(db, 'category_groups', g.id), { name }); } catch (err) { fail(err); }
+  };
+
+  const deleteGroup = async (g: CategoryGroup) => {
+    if (!confirm(`למחוק את קטגוריית האב "${g.name}"? הקטגוריות שבתוכה לא יימחקו.`)) return;
+    try { await deleteDoc(doc(db, 'category_groups', g.id)); } catch (err) { fail(err); }
+  };
+
+  /** Put a category in `targetId` (or in no group, when null), taking it out of any other. */
+  const moveCategory = async (catId: string, targetId: string | null) => {
+    const batch = writeBatch(db);
+    let changed = false;
+    for (const g of groups) {
+      const has = g.categoryIds.includes(catId);
+      if (g.id === targetId && !has) {
+        batch.update(doc(db, 'category_groups', g.id), { categoryIds: [...g.categoryIds, catId] });
+        changed = true;
+      } else if (g.id !== targetId && has) {
+        batch.update(doc(db, 'category_groups', g.id), { categoryIds: g.categoryIds.filter(id => id !== catId) });
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    try { await batch.commit(); } catch (err) { fail(err); }
+  };
+
+  /** Swap a group with its neighbour; sortOrder is rewritten for the whole list. */
+  const moveGroup = async (index: number, dir: -1 | 1) => {
+    const j = index + dir;
+    if (j < 0 || j >= groups.length) return;
+    const order = [...groups];
+    [order[index], order[j]] = [order[j], order[index]];
+    const batch = writeBatch(db);
+    order.forEach((g, i) => batch.update(doc(db, 'category_groups', g.id), { sortOrder: i }));
+    try { await batch.commit(); } catch (err) { fail(err); }
+  };
+
+  const dropProps = (targetId: string | null) => ({
+    onDragOver: (e: React.DragEvent) => { e.preventDefault(); setDragOver(targetId ?? '__none'); },
+    onDragLeave: () => setDragOver(null),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOver(null);
+      const catId = e.dataTransfer.getData('text/plain');
+      if (catId) moveCategory(catId, targetId);
+    },
+  });
+  const isOver = (targetId: string | null) => dragOver === (targetId ?? '__none');
+
+  const chip = (c: Category, onRemove?: () => void) => (
+    <span
+      key={c.id}
+      draggable
+      onDragStart={e => e.dataTransfer.setData('text/plain', c.id)}
+      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium bg-cream border border-line text-ink cursor-grab active:cursor-grabbing"
+    >
+      {c.name}
+      {onRemove && (
+        <button onClick={onRemove} className="text-gray-400 hover:text-red-400 transition-colors leading-none" title="הוצא מקטגוריית האב">
+          <X size={13} />
+        </button>
+      )}
+    </span>
+  );
+
+  return (
+    <div className="bg-white border border-line rounded-2xl p-5 space-y-4">
+      <div>
+        <h3 className="text-ink font-bold text-sm">קטגוריות אב</h3>
+        <p className="text-muted text-xs mt-1">
+          קטגוריית אב מאגדת כמה קטגוריות קיימות. בחרו קטגוריה מהרשימה שבכל קטגוריית אב, או גררו אותה לתוכה.
+        </p>
+      </div>
+
+      {groups.length === 0 && <p className="text-gray-400 text-sm">אין קטגוריות אב עדיין</p>}
+
+      <div className="space-y-3">
+        {groups.map((g, i) => {
+          const children = childrenOf(g);
+          return (
+            <div
+              key={g.id}
+              {...dropProps(g.id)}
+              className={`rounded-xl border p-4 space-y-3 transition-colors ${isOver(g.id) ? 'border-ink bg-cream' : 'border-line'}`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-ink flex-1">{g.name}</span>
+                <span className="text-xs text-muted">{children.length} קטגוריות</span>
+                <button onClick={() => moveGroup(i, -1)} disabled={i === 0} className="p-1 text-muted hover:text-ink disabled:opacity-30" title="הזז למעלה">
+                  <ChevronUp size={16} />
+                </button>
+                <button onClick={() => moveGroup(i, 1)} disabled={i === groups.length - 1} className="p-1 text-muted hover:text-ink disabled:opacity-30" title="הזז למטה">
+                  <ChevronDown size={16} />
+                </button>
+                <button onClick={() => renameGroup(g)} className="p-1 text-muted hover:text-ink" title="שינוי שם">
+                  <Pencil size={14} />
+                </button>
+                <button onClick={() => deleteGroup(g)} className="p-1 text-muted hover:text-red-500" title="מחק קטגוריית אב">
+                  <Trash2 size={14} />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 min-h-[2rem]">
+                {children.map(c => chip(c, () => moveCategory(c.id, null)))}
+                {children.length === 0 && <p className="text-gray-400 text-xs self-center">גררו לכאן קטגוריות, או בחרו מהרשימה</p>}
+              </div>
+
+              <select
+                value=""
+                onChange={e => e.target.value && moveCategory(e.target.value, g.id)}
+                className="w-full bg-cream border border-line rounded-xl px-3 py-2 text-sm text-ink outline-none focus:border-ink"
+              >
+                <option value="">+ הוספת קטגוריה לקטגוריית האב...</option>
+                {categories.filter(c => !g.categoryIds.includes(c.id)).map(c => {
+                  const from = groups.find(o => o.categoryIds.includes(c.id));
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {from ? `${c.name} (תועבר מ"${from.name}")` : c.name}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          );
+        })}
+      </div>
+
+      <div
+        {...dropProps(null)}
+        className={`rounded-xl border border-dashed p-4 space-y-2 transition-colors ${isOver(null) ? 'border-ink bg-cream' : 'border-line'}`}
+      >
+        <p className="text-xs font-bold text-muted">ללא קטגוריית אב</p>
+        <div className="flex flex-wrap gap-2 min-h-[2rem]">
+          {unassigned.map(c => chip(c))}
+          {unassigned.length === 0 && <p className="text-gray-400 text-xs self-center">כל הקטגוריות משויכות</p>}
+        </div>
+      </div>
+
+      <div className="flex gap-2">
+        <input
+          value={newName}
+          onChange={e => setNewName(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && addGroup()}
+          placeholder="שם קטגוריית אב חדשה, למשל: אירועים"
+          maxLength={50}
+          className="flex-1 bg-cream border border-line rounded-xl px-3 py-2 text-sm text-ink outline-none focus:border-ink transition-colors"
+        />
+        <button
+          onClick={addGroup}
+          disabled={saving || !newName.trim()}
+          className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-bold text-white disabled:opacity-50 transition-opacity hover:opacity-90"
+          style={{ background: `${INK}` }}
+        >
+          {saving ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+          הוסף
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ─────────────────────────────── DesignView ─────────────────────────── */
 /** Promotional images: a strip on the homepage, or a popup on arrival. */
 function DesignView({ banners }: { banners: SiteBanner[] }) {
@@ -3235,6 +3441,7 @@ function AdminDashboard() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [categoryGroups, setCategoryGroups] = useState<CategoryGroup[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [brandingOptions, setBrandingOptions] = useState<BrandingOption[]>([]);
   const [banners, setBanners] = useState<SiteBanner[]>([]);
@@ -3262,6 +3469,16 @@ function AdminDashboard() {
       collection(db, 'categories'),
       snap => setCategories(snap.docs.map(d => ({ id: d.id, ...d.data() } as Category))),
       onErr('categories')
+    );
+    const unsubG = onSnapshot(
+      collection(db, 'category_groups'),
+      snap => setCategoryGroups(
+        snap.docs
+          .map(d => ({ id: d.id, ...d.data() } as CategoryGroup))
+          .map(g => ({ ...g, categoryIds: g.categoryIds ?? [], sortOrder: g.sortOrder ?? 0 }))
+          .sort((a, b) => a.sortOrder - b.sortOrder)
+      ),
+      onErr('category_groups')
     );
     const unsubCust = onSnapshot(
       collection(db, 'customers'),
@@ -3292,7 +3509,7 @@ function AdminDashboard() {
     getDoc(doc(db, 'settings', 'content'))
       .then(d => { if (d.exists()) setAnnouncement(d.data()?.announcementBar ?? ''); })
       .catch(err => console.error('[Admin] content fetch error:', err));
-    return () => { unsubO(); unsubP(); unsubC(); unsubCust(); unsubB(); unsubBanners(); unsubCoupons(); };
+    return () => { unsubO(); unsubP(); unsubC(); unsubG(); unsubCust(); unsubB(); unsubBanners(); unsubCoupons(); };
   }, []);
 
   // Archived orders are out of sight everywhere except the archive tab — they must not
@@ -3381,7 +3598,7 @@ function AdminDashboard() {
           )}
           {activeTab === 'orders' && <OrdersView orders={orders} />}
           {activeTab === 'analytics' && <AnalyticsView orders={activeOrders} products={products} categories={categories} />}
-          {activeTab === 'products' && <ProductsView products={products} categories={categories} brandingOptions={brandingOptions} />}
+          {activeTab === 'products' && <ProductsView products={products} categories={categories} categoryGroups={categoryGroups} brandingOptions={brandingOptions} />}
           {activeTab === 'branding' && <BrandingView brandingOptions={brandingOptions} />}
           {activeTab === 'coupons' && <CouponsView coupons={coupons} />}
           {activeTab === 'design' && <DesignView banners={banners} />}
