@@ -955,7 +955,7 @@ exports.askGiftAssistant = onCall(
 );
 
 // ── Callable — check admins whitelist and set custom claim ───────────────────
-// Called by the frontend on first admin-route visit if the token lacks the claim.
+// Called by AuthContext when an admin signs in and their token lacks the claim.
 exports.grantAdminIfWhitelisted = onCall({ enforceAppCheck: false }, async (request) => {
   const uid   = request.auth?.uid;
   const email = request.auth?.token?.email;
@@ -969,17 +969,58 @@ exports.grantAdminIfWhitelisted = onCall({ enforceAppCheck: false }, async (requ
     // firestore.rules and AuthContext use: a *verified* address carrying
     // role 'admin'. Previously mere existence of the document was enough, and
     // the address was taken on trust however the caller had signed in.
-    if (await isWhitelistedAdmin(email, request.auth?.token?.email_verified)) {
-      await admin.auth().setCustomUserClaims(uid, { admin: true });
-      logger.info(`grantAdminIfWhitelisted: admin claim granted (uid=${uid})`);
-      return { isAdmin: true };
-    }
-    return { isAdmin: false };
+    const isAdmin = await isWhitelistedAdmin(email, request.auth?.token?.email_verified);
+    // Also takes the claim away from someone no longer on the list, in case
+    // `syncAdminClaim` missed the change (e.g. it was made before it existed).
+    await setAdminClaim(uid, isAdmin);
+    return { isAdmin };
   } catch (err) {
     logger.error("grantAdminIfWhitelisted error:", err);
     throw new HttpsError("internal", "Failed to check admin status");
   }
 });
+
+/**
+ * Set or clear the `admin` custom claim, keeping any other claims the user has.
+ * Clearing it also revokes the user's refresh tokens, so the claim cannot be
+ * renewed; an ID token already issued stays valid until it expires (<= 1 hour).
+ */
+async function setAdminClaim(uid, isAdmin) {
+  const user = await admin.auth().getUser(uid);
+  const claims = { ...(user.customClaims || {}) };
+  if ((claims.admin === true) === isAdmin) return;
+  if (isAdmin) claims.admin = true;
+  else delete claims.admin;
+  await admin.auth().setCustomUserClaims(uid, claims);
+  if (!isAdmin) await admin.auth().revokeRefreshTokens(uid);
+  logger.info(`admin claim ${isAdmin ? "granted" : "revoked"} (uid=${uid})`);
+}
+
+// ── Admin claim sync — `admins` is the one list that decides who is admin ────
+// Storage rules cannot read the named database "default", so they trust the
+// `admin` custom claim instead. This keeps the claim in step with the
+// collection: adding a doc with role 'admin' grants it, and deleting the doc
+// or changing its role revokes it, without waiting for the person to sign in.
+// Someone who has never signed in has no account yet; they get the claim from
+// `grantAdminIfWhitelisted` on their first sign-in.
+exports.syncAdminClaim = onDocumentWritten(
+  { document: "admins/{email}", database: "default" },
+  async (event) => {
+    const email = event.params.email;
+    const after = event.data?.after;
+    const listed = !!after?.exists && after.data()?.role === "admin";
+
+    let user;
+    try {
+      user = await admin.auth().getUserByEmail(email);
+    } catch (err) {
+      if (err.code === "auth/user-not-found") return;
+      throw err;
+    }
+    // Same bar as isWhitelistedAdmin: an unverified address proves nothing.
+    await setAdminClaim(user.uid, listed && user.emailVerified === true);
+  }
+);
 
 // ── Order creation — the only way an order enters Firestore ──────────────────
 //
