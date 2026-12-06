@@ -4,7 +4,7 @@ import GiftAssistant from './components/GiftAssistant';
 import CheckoutSuccess from './components/CheckoutSuccess';
 import { ShoppingCart, Package, Plus, Minus, Trash2, Camera, ChevronRight, ChevronLeft, CheckCircle2, X, Menu, Loader2, ChevronDown, Copy, Star, MessageCircle, Gift, Check, Instagram, Search } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Product, Category, CartItem, Coupon, SiteContent, Review, BrandingOption, ProductColorOption, ProductLengthOption, SiteBanner } from './types';
+import { Product, Category, CategoryGroup, CartItem, Coupon, SiteContent, Review, BrandingOption, ProductColorOption, ProductLengthOption, SiteBanner } from './types';
 import { effectivePrice } from './lib/pricing';
 import { embroideryPrice, getCartKey, unitPriceOf } from './lib/cart';
 import { availableStock, giftChoices, giftRequiresChoice, isSoldOut } from './lib/stock';
@@ -498,6 +498,12 @@ function StoreApp() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  /** Parent categories, each listing the ids of the categories it groups. */
+  const [categoryGroups, setCategoryGroups] = useState<CategoryGroup[]>([]);
+  /** A parent category picked as a whole — shows every product in its categories. */
+  const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  /** Which parent categories are expanded in the side menu. */
+  const [openMenuGroups, setOpenMenuGroups] = useState<string[]>([]);
   /** What the shopper typed into the catalog's search box. */
   const [catalogSearch, setCatalogSearch] = useState('');
   /** …and into the box builder's, which searches a different list. */
@@ -634,9 +640,15 @@ function StoreApp() {
     try {
       // `settings/store` is not fetched here — the cart context subscribes to it,
       // so the store rules stay live rather than being read once at boot.
-      const [productsSnapshot, categoriesSnapshot, brandingSnapshot, bannersSnapshot, contentDoc] = await Promise.all([
+      const [productsSnapshot, categoriesSnapshot, groupsSnapshot, brandingSnapshot, bannersSnapshot, contentDoc] = await Promise.all([
         getDocs(query(collection(db, "products"), orderBy("created_at", "desc"))),
         getDocs(collection(db, "categories")),
+        // Parent categories only arrange the menu — if they can't be read, the store
+        // falls back to the flat category list rather than failing to load.
+        getDocs(collection(db, "category_groups")).catch(err => {
+          console.error("[CategoryGroups] fetch failed:", err);
+          return null;
+        }),
         getDocs(collection(db, "branding_options")),
         // Banners are decoration — a failed read (e.g. rules not deployed yet) must not
         // take the catalogue down with it, so this one settles to null instead of rejecting.
@@ -648,7 +660,18 @@ function StoreApp() {
       ]);
 
       setProducts(productsSnapshot.docs.map(d => ({ id: d.id, ...d.data() })) as Product[]);
-      setCategories(categoriesSnapshot.docs.map(d => ({ id: d.id, ...d.data() })) as Category[]);
+      const cats = categoriesSnapshot.docs.map(d => ({ id: d.id, ...d.data() })) as Category[];
+      setCategories(cats);
+      if (groupsSnapshot) {
+        const known = new Set(cats.map(c => c.id));
+        setCategoryGroups(
+          (groupsSnapshot.docs.map(d => ({ id: d.id, ...d.data() })) as CategoryGroup[])
+            // Drop ids of deleted categories, and groups left with nothing in them.
+            .map(g => ({ ...g, categoryIds: (g.categoryIds ?? []).filter(id => known.has(id)) }))
+            .filter(g => g.categoryIds.length > 0)
+            .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+        );
+      }
       setBrandingOptions(
         (brandingSnapshot.docs.map(d => ({ id: d.id, ...d.data() })) as BrandingOption[])
           .filter(b => b.isActive !== false)
@@ -1186,9 +1209,20 @@ function StoreApp() {
   // The catalog, narrowed by the category chips and then by whatever was typed
   // into the search box. Both together: a shopper who filtered to "נרות" and
   // then searched expects to be searching inside נרות.
-  const inCategory: Product[] = selectedCategory
-    ? products.filter(p => p.category_id === selectedCategory)
-    : products;
+  const activeGroup = categoryGroups.find(g => g.id === selectedGroup) ?? null;
+  const inCategory: Product[] = activeGroup
+    ? products.filter(p => activeGroup.categoryIds.includes(p.category_id))
+    : selectedCategory
+      ? products.filter(p => p.category_id === selectedCategory)
+      : products;
+  /** The parent of the selected category, if it has one — its siblings show as a second row. */
+  const groupOfSelected = activeGroup
+    ?? categoryGroups.find(g => selectedCategory && g.categoryIds.includes(selectedCategory))
+    ?? null;
+  const groupedIds = new Set(categoryGroups.flatMap(g => g.categoryIds));
+  /** Categories in no parent — listed on their own, as before parents existed. */
+  const ungroupedCategories = categories.filter(c => !groupedIds.has(c.id));
+  const categoryName = (id: string) => categories.find(c => c.id === id)?.name ?? '';
   const filteredProducts = filterByName(inCategory, catalogSearch);
   /** The home page's own grid, shown only when there is no showcase strip. */
   const homeMatches: Product[] = filterByName(products, catalogSearch);
@@ -1207,8 +1241,9 @@ function StoreApp() {
   const isShowcase = featuredProducts.length > 0;
   const featuredTitle = settings.featured_title?.trim() || 'מוצרים נבחרים';
 
-  const openCatalog = (categoryId: string | null = null) => {
+  const openCatalog = (categoryId: string | null = null, groupId: string | null = null) => {
     setSelectedCategory(categoryId);
+    setSelectedGroup(groupId);
     navigateTo('catalog');
     window.scrollTo(0, 0);
   };
@@ -1450,7 +1485,7 @@ function StoreApp() {
 
             <div className="flex items-center gap-4">
               <h2 className="text-2xl font-bold text-gray-800">
-                {categories.find(c => c.id === selectedCategory)?.name ?? 'כל המוצרים'}
+                {activeGroup?.name ?? categories.find(c => c.id === selectedCategory)?.name ?? 'כל המוצרים'}
               </h2>
               <div className="flex-1 h-px bg-gradient-to-r from-[#1A1A18]/30 to-transparent" />
             </div>
@@ -1460,17 +1495,40 @@ function StoreApp() {
             {/* Category filter — the drawer does this too, but a shopper who
                 landed on /catalog directly shouldn't have to go find it. */}
             {categories.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                <button onClick={() => setSelectedCategory(null)}
-                  className={`px-4 py-2 rounded-full text-sm border transition-colors ${!selectedCategory ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
-                  הכל
-                </button>
-                {categories.map(cat => (
-                  <button key={cat.id} onClick={() => setSelectedCategory(cat.id)}
-                    className={`px-4 py-2 rounded-full text-sm border transition-colors ${selectedCategory === cat.id ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
-                    {cat.name}
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={() => { setSelectedCategory(null); setSelectedGroup(null); }}
+                    className={`px-4 py-2 rounded-full text-sm border transition-colors ${!selectedCategory && !selectedGroup ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
+                    הכל
                   </button>
-                ))}
+                  {categoryGroups.map(g => (
+                    <button key={g.id} onClick={() => { setSelectedGroup(g.id); setSelectedCategory(null); }}
+                      className={`inline-flex items-center gap-1 px-4 py-2 rounded-full text-sm border transition-colors ${groupOfSelected?.id === g.id ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
+                      {g.name} <ChevronDown size={14} />
+                    </button>
+                  ))}
+                  {ungroupedCategories.map(cat => (
+                    <button key={cat.id} onClick={() => { setSelectedCategory(cat.id); setSelectedGroup(null); }}
+                      className={`px-4 py-2 rounded-full text-sm border transition-colors ${selectedCategory === cat.id ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
+                      {cat.name}
+                    </button>
+                  ))}
+                </div>
+                {/* Inside a parent: "all of it", then each of its categories. */}
+                {groupOfSelected && (
+                  <div className="flex flex-wrap gap-2 ps-4 border-s-2 border-line">
+                    <button onClick={() => { setSelectedGroup(groupOfSelected.id); setSelectedCategory(null); }}
+                      className={`px-3 py-1.5 rounded-full text-xs border transition-colors ${selectedGroup === groupOfSelected.id ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
+                      כל {groupOfSelected.name}
+                    </button>
+                    {groupOfSelected.categoryIds.map(id => (
+                      <button key={id} onClick={() => { setSelectedCategory(id); setSelectedGroup(null); }}
+                        className={`px-3 py-1.5 rounded-full text-xs border transition-colors ${selectedCategory === id ? 'bg-ink text-cream border-ink' : 'border-line text-body hover:border-line-strong'}`}>
+                        {categoryName(id)}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2668,11 +2726,45 @@ function StoreApp() {
               <div className="flex-grow overflow-y-auto p-6 space-y-2">
                 <button
                   onClick={() => { setIsMenuOpen(false); openCatalog(null); }}
-                  className={`w-full text-right px-6 py-4 rounded-2xl transition-all font-bold ${!selectedCategory ? 'bg-ink/5 text-ink' : 'hover:bg-gray-50 text-gray-600'}`}
+                  className={`w-full text-right px-6 py-4 rounded-2xl transition-all font-bold ${!selectedCategory && !selectedGroup ? 'bg-ink/5 text-ink' : 'hover:bg-gray-50 text-gray-600'}`}
                 >
                   הכל
                 </button>
-                {categories.map(cat => (
+                {categoryGroups.map(g => {
+                  const open = openMenuGroups.includes(g.id);
+                  return (
+                    <div key={g.id}>
+                      <button
+                        onClick={() => setOpenMenuGroups(prev => open ? prev.filter(id => id !== g.id) : [...prev, g.id])}
+                        aria-expanded={open}
+                        className={`w-full flex items-center justify-between text-right px-6 py-4 rounded-2xl transition-all font-bold ${groupOfSelected?.id === g.id ? 'bg-ink/5 text-ink' : 'hover:bg-gray-50 text-gray-600'}`}
+                      >
+                        {g.name}
+                        <ChevronDown size={18} className={`transition-transform ${open ? 'rotate-180' : ''}`} />
+                      </button>
+                      {open && (
+                        <div className="ps-6 space-y-1 mt-1">
+                          <button
+                            onClick={() => { setIsMenuOpen(false); openCatalog(null, g.id); }}
+                            className={`w-full text-right px-6 py-3 rounded-2xl transition-all text-sm font-bold ${selectedGroup === g.id ? 'bg-ink/5 text-ink' : 'hover:bg-gray-50 text-gray-500'}`}
+                          >
+                            כל {g.name}
+                          </button>
+                          {g.categoryIds.map(id => (
+                            <button
+                              key={id}
+                              onClick={() => { setIsMenuOpen(false); openCatalog(id); }}
+                              className={`w-full text-right px-6 py-3 rounded-2xl transition-all text-sm font-bold ${selectedCategory === id ? 'bg-ink/5 text-ink' : 'hover:bg-gray-50 text-gray-500'}`}
+                            >
+                              {categoryName(id)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {ungroupedCategories.map(cat => (
                   <button
                     key={cat.id}
                     onClick={() => { setIsMenuOpen(false); openCatalog(cat.id); }}

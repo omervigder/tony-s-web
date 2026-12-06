@@ -153,6 +153,20 @@ export interface Category {
   name: string;
 }
 
+/**
+ * A parent category ("אירועים") grouping existing categories. Membership lives
+ * here, as a list of category ids, so the category documents themselves are
+ * never touched. A category belongs to at most one group; ids pointing at a
+ * deleted category are ignored wherever the list is read.
+ */
+export interface CategoryGroup {
+  id: string;
+  name: string;
+  categoryIds: string[];
+  sortOrder: number;
+  created_at?: any;
+}
+
 export interface OrderItem extends SelectedOptions {
   id: string;
   name: string;

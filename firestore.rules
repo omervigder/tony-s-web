@@ -28,6 +28,12 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // Parent categories — hold a list of category ids, never edit categories.
+    match /category_groups/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
     // ── Coupons — admin-only ──────────────────────────────────────────────
     // These used to be world-readable so the cart could look a code up
     // directly, which also let one query enumerate every code, value and
