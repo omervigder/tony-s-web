@@ -73,6 +73,27 @@ async function allowRequest(bucket, key, max, windowMs) {
   }
 }
 
+/** Failed coupon guesses allowed per caller per window before checks are refused. */
+const COUPON_MAX_FAILS = 10;
+const COUPON_FAIL_WINDOW_MS = 15 * 60_000;
+
+/** True when `key` has already used up `max` in the current window of `bucket`.
+ *  Reads only — the counter is advanced by `allowRequest` when a failure happens.
+ *  Fails open, like `allowRequest`. */
+async function isLockedOut(bucket, key, max, windowMs) {
+  const id = `${bucket}__${String(key).replace(/[^\w.@:-]/g, "_").slice(0, 200)}`;
+  try {
+    const snap = await db.collection("rate_limits").doc(id).get();
+    if (!snap.exists) return false;
+    const rec = snap.data();
+    const inWindow = typeof rec.windowStart === "number" && Date.now() - rec.windowStart < windowMs;
+    return inWindow && (rec.count || 0) >= max;
+  } catch (err) {
+    logger.error(`isLockedOut: lookup failed for ${bucket}, allowing through`, err);
+    return false;
+  }
+}
+
 /** Who to count against. A signed-in uid is stable; otherwise the caller's IP.
  *  Neither is unforgeable — this throttles abuse, it does not authenticate. */
 function rateLimitKey(request) {
@@ -1133,8 +1154,9 @@ async function priceCartLines(rawItems) {
   };
 
   return rawItems.map((raw) => {
-    const quantity = Math.floor(Number(raw.quantity));
-    if (!Number.isFinite(quantity) || quantity < 1 || quantity > MAX_LINE_QUANTITY) {
+    // Whole and positive, or refused — 1.5 used to be floored to 1 silently.
+    const quantity = Number(raw.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_LINE_QUANTITY) {
       throw new HttpsError("invalid-argument", "כמות לא תקינה בהזמנה");
     }
 
@@ -1160,8 +1182,8 @@ async function priceCartLines(rawItems) {
         if (!p) {
           throw new HttpsError("failed-precondition", "פריט במארז אינו קיים עוד — אנא בנו את המארז מחדש");
         }
-        const qty = Math.floor(Number(entry.quantity));
-        if (!Number.isFinite(qty) || qty < 1 || qty > MAX_LINE_QUANTITY) {
+        const qty = Number(entry.quantity);
+        if (!Number.isInteger(qty) || qty < 1 || qty > MAX_LINE_QUANTITY) {
           throw new HttpsError("invalid-argument", `כמות לא תקינה עבור ${p.name}`);
         }
         // Each filling is consumed once per unit of it, per box.
@@ -1325,15 +1347,26 @@ async function priceCartLines(rawItems) {
   });
 }
 
+/** True when `id` can be used as a Firestore document id. "/", "." and "..",
+ *  and "__x__" names are not — passing them to `.doc()` throws, which reached
+ *  callers of validateCouponCode as a 500 INTERNAL. */
+function isValidDocId(id) {
+  return !id.includes("/") && id !== "." && id !== ".." && !/^__.*__$/.test(id);
+}
+
 /** Resolve a coupon code to its document, honouring the "id is the code" convention. */
 async function loadCouponByCode(code) {
-  if (!code) return null;
-  const normalized = String(code).trim().toUpperCase().slice(0, 64);
+  if (!code || typeof code !== "string") return null;
+  const normalized = code.trim().toUpperCase().slice(0, 64);
   if (!normalized) return null;
 
-  const direct = await db.collection("coupons").doc(normalized).get();
-  if (direct.exists) return { id: direct.id, ...direct.data() };
-
+  // Codes are created as their own doc id, so try that first — but only when the
+  // input is a legal id. The field query below still finds any older code
+  // whatever characters it holds, so no existing coupon stops working.
+  if (isValidDocId(normalized)) {
+    const direct = await db.collection("coupons").doc(normalized).get();
+    if (direct.exists) return { id: direct.id, ...direct.data() };
+  }
   const found = await db.collection("coupons").where("code", "==", normalized).limit(1).get();
   if (found.empty) return null;
   return { id: found.docs[0].id, ...found.docs[0].data() };
@@ -1377,6 +1410,12 @@ exports.createOrder = onCall({ cors: true }, async (request) => {
 
   // ── Price everything from the catalog ─────────────────────────────────────
   const lines = await priceCartLines(d.items);
+
+  // One coupon per order: `couponCode` is a single string. An array or any other
+  // shape is refused rather than coerced, so codes cannot be stacked.
+  if (d.couponCode != null && d.couponCode !== "" && typeof d.couponCode !== "string") {
+    throw new HttpsError("invalid-argument", "קוד קופון לא תקין");
+  }
 
   const [settingsSnap, coupon] = await Promise.all([
     db.collection("settings").doc("store").get(),
@@ -1528,43 +1567,71 @@ exports.validateCouponCode = onCall({ cors: true }, async (request) => {
   const code = String(request.data?.code || "").trim().toUpperCase().slice(0, 64);
   if (!code) throw new HttpsError("invalid-argument", "קוד קופון חסר");
 
-  const subtotal = money(request.data?.subtotal);
+  try {
+    // Brute-force lockout: a caller who keeps guessing wrong codes is stopped
+    // well before the per-minute cap would. Only *failed* guesses count, so a
+    // shopper re-checking a valid code is never locked out. createOrder does not
+    // use this — a locked-out shopper can still check out, just not via a coupon.
+    const failKey = rateLimitKey(request);
+    if (await isLockedOut("couponFail", failKey, COUPON_MAX_FAILS, COUPON_FAIL_WINDOW_MS)) {
+      throw new HttpsError("resource-exhausted", "יותר מדי ניסיונות. נסו שוב מאוחר יותר.");
+    }
 
-  const settingsSnap = await db.collection("settings").doc("store").get();
-  if (settingsSnap.exists && settingsSnap.data().coupons_enabled === false) {
-    return { ok: false, reason: "not_found" };
-  }
+    const subtotal = money(request.data?.subtotal);
 
-  const coupon = await loadCouponByCode(code);
-  const check = validateCoupon(coupon, subtotal);
-  if (!check.ok) {
-    // `not_found` and `inactive` are reported as given: distinguishing them
-    // would confirm which codes exist.
+    const settingsSnap = await db.collection("settings").doc("store").get();
+    if (settingsSnap.exists && settingsSnap.data().coupons_enabled === false) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    const coupon = await loadCouponByCode(code);
+    const check = validateCoupon(coupon, subtotal);
+    if (!check.ok) {
+      if (check.reason === "not_found" || check.reason === "inactive") {
+        await allowRequest("couponFail", failKey, COUPON_MAX_FAILS, COUPON_FAIL_WINDOW_MS);
+      }
+      // `not_found` and `inactive` are reported as given: distinguishing them
+      // would confirm which codes exist.
+      return {
+        ok: false,
+        reason: check.reason,
+        ...(check.minOrderAmount != null && { minOrderAmount: check.minOrderAmount }),
+      };
+    }
+
+    // Only what the cart needs to display and price the discount. `description`
+    // is an admin note, and the usage counters are nobody's business — the real
+    // limits are re-checked by createOrder against the live document anyway.
     return {
-      ok: false,
-      reason: check.reason,
-      ...(check.minOrderAmount != null && { minOrderAmount: check.minOrderAmount }),
+      ok: true,
+      coupon: {
+        id: coupon.id,
+        code: coupon.code,
+        type: coupon.type,
+        value: money(coupon.value),
+        isActive: true,
+        expiryDate: coupon.expiryDate || "",
+        ...(coupon.minOrderAmount != null && { minOrderAmount: money(coupon.minOrderAmount) }),
+        ...(coupon.maxDiscount != null && { maxDiscount: money(coupon.maxDiscount) }),
+        ...(coupon.freeShipping === true && { freeShipping: true }),
+      },
     };
+  } catch (err) {
+    // Expected refusals pass through as they are. Anything else is a bug or an
+    // outage: log it here, and give the caller a plain answer with no internals.
+    if (err instanceof HttpsError) throw err;
+    logger.error("validateCouponCode: unexpected error", err);
+    throw new HttpsError("failed-precondition", "קוד לא תקף");
   }
-
-  // Only what the cart needs to display and price the discount. `description`
-  // is an admin note, and the usage counters are nobody's business — the real
-  // limits are re-checked by createOrder against the live document anyway.
-  return {
-    ok: true,
-    coupon: {
-      id: coupon.id,
-      code: coupon.code,
-      type: coupon.type,
-      value: money(coupon.value),
-      isActive: true,
-      expiryDate: coupon.expiryDate || "",
-      ...(coupon.minOrderAmount != null && { minOrderAmount: money(coupon.minOrderAmount) }),
-      ...(coupon.maxDiscount != null && { maxDiscount: money(coupon.maxDiscount) }),
-      ...(coupon.freeShipping === true && { freeShipping: true }),
-    },
-  };
 });
+
+/** Plain text from untrusted input: drops tags, then any stray angle brackets. */
+function stripHtml(value) {
+  return String(value || "")
+    .replace(/<\/?[a-zA-Z!][^>]*>/g, "")
+    .replace(/[<>]/g, "")
+    .trim();
+}
 
 // ── Review submission ────────────────────────────────────────────────────────
 // Guests wrote straight into `reviews` with no throttle, so the product pages
@@ -1580,8 +1647,11 @@ exports.submitReview = onCall({ cors: true }, async (request) => {
 
   const d = request.data || {};
   const productId = String(d.productId || "").trim();
-  const customerName = String(d.customerName || "").trim().slice(0, 100);
-  const message = String(d.message || "").trim().slice(0, 1000);
+  // Stored as plain text. The site renders these as text already (React escapes
+  // them), so this is defence in depth for anything that might not: tags and
+  // angle brackets are removed before the review is saved.
+  const customerName = stripHtml(d.customerName).slice(0, 100);
+  const message = stripHtml(d.message).slice(0, 1000);
   const rating = Math.floor(Number(d.rating));
 
   if (!productId) throw new HttpsError("invalid-argument", "מוצר חסר");
@@ -1620,7 +1690,8 @@ exports.submitReview = onCall({ cors: true }, async (request) => {
 exports.createGrowPayment = onCall(
   { cors: true, secrets: [growUserId, growPageCode, growCallbackSecret] },
   async (request) => {
-    const { orderId, description } = request.data;
+    requireAppCheck(request, "createGrowPayment");
+    const { orderId, description } = request.data || {};
 
     if (!orderId) {
       throw new HttpsError("invalid-argument", "Missing orderId");
