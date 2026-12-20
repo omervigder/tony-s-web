@@ -1,4 +1,5 @@
 import { initializeApp } from "firebase/app";
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
 import { initializeFirestore, collection, addDoc, getDocs, doc, deleteDoc, getDoc, setDoc, query, orderBy } from "firebase/firestore";
 import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { getAuth, setPersistence, browserLocalPersistence, GoogleAuthProvider } from "firebase/auth";
@@ -18,6 +19,19 @@ const firebaseConfig = {
 };
 
 export const app = initializeApp(firebaseConfig);
+
+// App Check proves a request comes from this storefront and not from a script
+// calling the functions directly. It starts only when a reCAPTCHA Enterprise site
+// key is configured, so a build without one behaves exactly as before. The
+// functions refuse token-less calls only once ENFORCE_APP_CHECK is switched on,
+// which must wait until this has shipped and the console shows verified traffic.
+const appCheckSiteKey = import.meta.env.VITE_APPCHECK_SITE_KEY;
+if (appCheckSiteKey) {
+  initializeAppCheck(app, {
+    provider: new ReCaptchaEnterpriseProvider(appCheckSiteKey),
+    isTokenAutoRefreshEnabled: true,
+  });
+}
 
 export const db = initializeFirestore(app, { experimentalForceLongPolling: true }, "default");
 export const storage = getStorage(app);
